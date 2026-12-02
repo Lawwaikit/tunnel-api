@@ -10,6 +10,17 @@
 	"observability": {
 		"enabled": true
 	},
+	/**
+	 * KV 绑定
+	 * id 请在 Cloudflare Dashboard -> Workers & Pages -> KV -> TUNNEL 中查看，
+	 * 或运行 `npx wrangler kv namespace list` 获取后替换下面的占位符。
+	 */
+	"kv_namespaces": [
+		{
+			"binding": "TUNNEL",
+			"id": "25909be1a913478f9d7919e8517d8ce1"
+		}
+	],
 	"upload_source_maps": true
 	/**
 	 * Smart Placement

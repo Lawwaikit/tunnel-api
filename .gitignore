@@ -166,8 +166,17 @@ dist
 !.env.example
 .wrangler/
 
+# Python runtime artifacts
+__pycache__/
+*.pyc
+
+# Runtime output from jenkins_tunnel_sync.py
+tunnels.json
+sync.out.log
+sync.err.log
+
+# AI agent
+.workbuddy/
+
 # VSCode / editor settings
 .vscode/
-
-# WorkBuddy 本地工作记录
-.workbuddy/

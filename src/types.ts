@@ -1,12 +1,15 @@
 import type { Context } from "hono";
-import { z } from "zod";
 
-export type AppContext = Context<{ Bindings: Env }>;
+/**
+ * Env 由 `wrangler types` 生成；此处在类型层补充 KV 绑定和可选密钥。
+ * 修改 wrangler 配置后记得重新运行 `npm run cf-typegen`。
+ */
+export type TunnelEnv = Env & {
+	TUNNEL: KVNamespace;
+	/** 可选：GitHub Webhook Secret，设置后校验 X-Hub-Signature-256 */
+	GITHUB_WEBHOOK_SECRET?: string;
+	/** 可选：更新隧道接口的 Bearer Token，设置后强制鉴权 */
+	UPDATE_TUNNEL_TOKEN?: string;
+};
 
-export const Task = z.object({
-	name: z.string().openapi({ example: "lorem" }),
-	slug: z.string(),
-	description: z.string().optional(),
-	completed: z.boolean().default(false),
-	due_date: z.iso.date(),
-});
+export type AppContext = Context<{ Bindings: TunnelEnv }>;
