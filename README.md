@@ -22,9 +22,10 @@ GitHub Webhook ──> POST /github-webhook/example_tunnel ──> Worker ──
 
 ```text
 src/
-  index.ts                     Hono 入口、Swagger、路由注册
+  index.ts                     Hono 入口、Swagger、路由注册、请求日志中间件
   types.ts                     Env 绑定类型
   auth.ts                      更新接口 Bearer 鉴权
+  logger.ts                    结构化日志（JSON，按 event/level 可查询）
   tunnelName.ts                隧道名规范化（与同步脚本共用同一规则）
   endpoints/
     updateTunnel.ts            POST /update-tunnel，写单条
@@ -155,6 +156,40 @@ GitHub Webhook 页面把 Payload URL 填为 `https://<your-worker>/github-webhoo
 ### `/github-webhook`（旧路径，兼容保留）
 
 不带隧道名时先找历史 key `JENKINS_TUNNEL` / `JENKINS_TUNNEl`，再在 KV 里找任意含 `JENKINS` 的隧道主 key。新的 GitHub Webhook 建议改用带隧道名的路径。
+
+## 日志
+
+Worker 已开启 Workers Logs（`wrangler.jsonc` 的 `observability.enabled: true`），接口按结构化 JSON 输出日志，每条都带 `level` / `event` / `ts` / `request_id`，同一请求可用 `request_id` 串起来。
+
+主要事件：
+
+| event | 时机 |
+|---|---|
+| `request.start` / `request.complete` | 每个请求的开始与结束（含 `method`、`path`、`status`、`duration_ms`） |
+| `request.error` | 未捕获异常（含 `detail`） |
+| `route.not_found` | 404 |
+| `update_tunnel.unauthorized` / `update_tunnels.unauthorized` | 更新接口鉴权失败 |
+| `update_tunnel.invalid_name` / `update_tunnels.invalid_name` | 隧道名规范化后不是合法 KV key |
+| `update_tunnel.written` / `update_tunnels.written` | 写入 KV 成功（含隧道名、URL、TTL、去重数） |
+| `update_tunnel.kv_put_failed` / `update_tunnels.kv_put_failed` | KV 写入失败 |
+| `webhook.invalid_signature` / `webhook.method_not_allowed` | 签名错误 / 非 POST |
+| `webhook.target_missing` / `webhook.invalid_target_url` | KV 里找不到目标或目标 URL 非法 |
+| `webhook.forwarded` / `webhook.forward_failed` | 转发成功（含上游状态码、耗时）或失败 |
+
+查看方式：
+
+```bash
+# 实时看线上日志（需要 Cloudflare CLI）
+cf observability tail --worker tunnel-api
+
+# 本地开发实时日志
+npx wrangler dev        # 终端直接打印
+npx wrangler tail tunnel-api   # 已部署 Worker 的实时 tail
+```
+
+Dashboard：**Workers & Pages → tunnel-api → Observability → Logs**，可按 `event`、`level`、`request_id`、`path`、`status` 等字段过滤和聚合。例如想排查某次同步，按 `event = update_tunnels.written` 过滤；想看某次 webhook 转发，按 `event = webhook.forwarded` 或 `webhook.forward_failed` 过滤。
+
+日志不打印请求体、Bearer token 或 webhook secret，但会记录转发的目标 URL 和隧道名——这些是排障所需，配置 `GITHUB_WEBHOOK_SECRET` 时不要在 Secret 里放敏感数据以外的信息。
 
 ## 常见错误
 

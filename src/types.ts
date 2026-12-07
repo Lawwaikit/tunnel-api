@@ -12,4 +12,12 @@ export type TunnelEnv = Env & {
 	UPDATE_TUNNEL_TOKEN?: string;
 };
 
-export type AppContext = Context<{ Bindings: TunnelEnv }>;
+/** Hono 上下文类型：Bindings 是环境绑定，Variables 是请求内共享的日志字段 */
+export type AppEnv = {
+	Bindings: TunnelEnv;
+	Variables: {
+		requestId: string;
+	};
+};
+
+export type AppContext = Context<AppEnv>;

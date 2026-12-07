@@ -1,6 +1,7 @@
 import { contentJson, OpenAPIRoute } from "chanfana";
 import { z } from "zod";
 import { isAuthorized } from "../auth";
+import { log, requestFields } from "../logger";
 import { isValidTunnelName, normalizeTunnelName } from "../tunnelName";
 import { type AppContext } from "../types";
 import { ExpirationTtl, TunnelName, TunnelUrl } from "./updateTunnel";
@@ -59,11 +60,17 @@ export class UpdateTunnels extends OpenAPIRoute {
 
 	async handle(c: AppContext) {
 		if (!isAuthorized(c)) {
+			log.warn("update_tunnels.unauthorized", requestFields(c));
 			return c.json({ success: false, error: "Unauthorized" }, 401);
 		}
 
 		const data = await this.getValidatedData<typeof this.schema>();
 		const { tunnels, expiration_ttl } = data.body;
+		log.info("update_tunnels.received", {
+			...requestFields(c),
+			received: tunnels.length,
+			expiration_ttl: expiration_ttl ?? null,
+		});
 
 		/**
 		 * KV 对同一个 key 每秒只能写一次，重复写会 429。
@@ -76,6 +83,11 @@ export class UpdateTunnels extends OpenAPIRoute {
 		for (const item of tunnels) {
 			const key = normalizeTunnelName(item.tunnel_name);
 			if (!isValidTunnelName(key)) {
+				log.warn("update_tunnels.invalid_name", {
+					...requestFields(c),
+					tunnel_name: item.tunnel_name,
+					normalized_key: key,
+				});
 				return c.json(
 					{
 						success: false,
@@ -101,14 +113,32 @@ export class UpdateTunnels extends OpenAPIRoute {
 
 		// 顺序写：即便将来同一 key 出现重复也能避免 429
 		for (const [key, entry] of entries) {
-			await c.env.TUNNEL.put(key, entry.tunnel_url, {
-				metadata: { updated_at: updatedAt },
-				...(entry.expiration_ttl === undefined
-					? {}
-					: { expirationTtl: entry.expiration_ttl }),
-			});
+			try {
+				await c.env.TUNNEL.put(key, entry.tunnel_url, {
+					metadata: { updated_at: updatedAt },
+					...(entry.expiration_ttl === undefined
+						? {}
+						: { expirationTtl: entry.expiration_ttl }),
+				});
+			} catch (error) {
+				log.error("update_tunnels.kv_put_failed", {
+					...requestFields(c),
+					tunnel_name: key,
+					written_before_failure: written.length,
+					detail: error instanceof Error ? error.message : String(error),
+				});
+				throw error;
+			}
 			written.push(entry);
 		}
+
+		log.info("update_tunnels.written", {
+			...requestFields(c),
+			received: tunnels.length,
+			written: written.length,
+			deduped: tunnels.length - written.length,
+			keys: written.map((entry) => entry.tunnel_name),
+		});
 
 		return c.json({
 			success: true,

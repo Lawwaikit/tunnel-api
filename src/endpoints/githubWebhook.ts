@@ -1,6 +1,7 @@
 import type { Handler } from "hono";
+import { log, requestFields } from "../logger";
 import { normalizeTunnelName } from "../tunnelName";
-import { type TunnelEnv } from "../types";
+import { type AppEnv } from "../types";
 
 /** 不应透传的请求头（逐跳头、CF 内部头、由 fetch 自行计算的头） */
 const SKIP_REQUEST_HEADERS = new Set([
@@ -127,8 +128,12 @@ async function findLegacyTarget(kv: KVNamespace): Promise<string | undefined> {
 	return undefined;
 }
 
-export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
+export const githubWebhook: Handler<AppEnv> = async (c) => {
 	if (c.req.method !== "POST") {
+		log.warn("webhook.method_not_allowed", {
+			...requestFields(c),
+			actual_method: c.req.method,
+		});
 		return c.json({ error: "Method Not Allowed" }, 405, { Allow: "POST" });
 	}
 
@@ -144,6 +149,7 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 			payload,
 		))
 	) {
+		log.warn("webhook.invalid_signature", requestFields(c));
 		return c.json({ error: "Invalid webhook signature" }, 401);
 	}
 
@@ -158,6 +164,10 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 	}
 
 	if (!targetUrl) {
+		log.warn("webhook.target_missing", {
+			...requestFields(c),
+			tunnel_name: tunnelName ?? null,
+		});
 		return c.json(
 			{
 				error: tunnelName
@@ -170,6 +180,11 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 
 	const target = resolveTargetUrl(targetUrl);
 	if (!target) {
+		log.warn("webhook.invalid_target_url", {
+			...requestFields(c),
+			tunnel_name: tunnelName ?? null,
+			target_url: targetUrl,
+		});
 		return c.json(
 			{
 				error: tunnelName
@@ -188,6 +203,7 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 	});
 
 	let upstream: Response;
+	const forwardStart = Date.now();
 	try {
 		upstream = await fetch(target.toString(), {
 			method: "POST",
@@ -198,6 +214,13 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 			signal: AbortSignal.timeout(8_000),
 		});
 	} catch (error) {
+		log.error("webhook.forward_failed", {
+			...requestFields(c),
+			tunnel_name: tunnelName ?? null,
+			target_url: target.toString(),
+			duration_ms: Date.now() - forwardStart,
+			detail: error instanceof Error ? error.message : String(error),
+		});
 		return c.json(
 			{
 				error: "转发失败",
@@ -206,6 +229,15 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 			502,
 		);
 	}
+
+	log.info("webhook.forwarded", {
+		...requestFields(c),
+		tunnel_name: tunnelName ?? null,
+		target_url: target.toString(),
+		upstream_status: upstream.status,
+		duration_ms: Date.now() - forwardStart,
+		payload_bytes: payload.byteLength,
+	});
 
 	const responseHeaders = new Headers();
 	upstream.headers.forEach((value, name) => {

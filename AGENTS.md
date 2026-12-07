@@ -22,14 +22,16 @@ GitHub Webhook ──> POST /github-webhook/example_tunnel ──> Worker ──
 5. **改了 `wrangler.jsonc` 的 binding 后必须重新生成类型**：`npm run cf-typegen`（等价于 `wrangler types`）。
 6. **类型检查用 `npx -y -p typescript tsc --noEmit`**：项目未把 TypeScript 列为依赖，直接 `npx tsc` 会误装废弃的 `tsc@2.0.4` 并报错。
 7. **不要恢复模板任务接口**：`/api/tasks` 那套 CRUD 是 chanfana 模板示例，已删除。
+8. **日志用 `src/logger.ts` 的结构化 JSON**：所有新日志走 `log.info/warn/error(event, fields)`，必须带 `event` 和 `request_id`（用 `requestFields(c)`），不要散落 `console.log("字符串")`。CF Workers Logs 会按 JSON 字段索引；查看用 `cf observability tail --worker tunnel-api` 或 Dashboard → Observability。
 
 ## 项目结构
 
 ```text
 src/
-  index.ts                     Hono 入口、Swagger、路由注册
-  types.ts                     Env 绑定类型（两个可选 secret）
+  index.ts                     Hono 入口、Swagger、路由注册、请求日志中间件
+  types.ts                     Env 绑定类型（含 AppEnv.Variables.requestId）
   auth.ts                      更新接口 Bearer 鉴权
+  logger.ts                    结构化日志（JSON，event/level/request_id）
   tunnelName.ts                隧道名规范化 + KV key 合法性校验
   endpoints/
     updateTunnel.ts            POST /update-tunnel，写单条
@@ -50,6 +52,7 @@ npm run cf-typegen                        # 改 binding 后重新生成类型
 npx wrangler secret put UPDATE_TUNNEL_TOKEN
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 npx wrangler deploy                       # 部署，会立即创建新版本
+cf observability tail --worker tunnel-api # 实时看线上结构化日志
 ```
 
 本地调试需要鉴权分支时在根目录建 `.dev.vars`，保存后重启 `wrangler dev`：

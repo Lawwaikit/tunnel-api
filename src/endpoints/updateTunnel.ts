@@ -1,6 +1,7 @@
 import { contentJson, OpenAPIRoute } from "chanfana";
 import { z } from "zod";
 import { isAuthorized } from "../auth";
+import { log, requestFields } from "../logger";
 import { isValidTunnelName, normalizeTunnelName } from "../tunnelName";
 import { type AppContext } from "../types";
 
@@ -74,6 +75,7 @@ export class UpdateTunnel extends OpenAPIRoute {
 
 	async handle(c: AppContext) {
 		if (!isAuthorized(c)) {
+			log.warn("update_tunnel.unauthorized", requestFields(c));
 			return c.json({ success: false, error: "Unauthorized" }, 401);
 		}
 
@@ -81,6 +83,11 @@ export class UpdateTunnel extends OpenAPIRoute {
 		const { tunnel_name, tunnel_url, expiration_ttl } = data.body;
 		const key = normalizeTunnelName(tunnel_name);
 		if (!isValidTunnelName(key)) {
+			log.warn("update_tunnel.invalid_name", {
+				...requestFields(c),
+				tunnel_name,
+				normalized_key: key,
+			});
 			return c.json(
 				{ success: false, error: "tunnel_name 规范化后不是合法 KV key" },
 				400,
@@ -88,9 +95,25 @@ export class UpdateTunnel extends OpenAPIRoute {
 		}
 
 		const updatedAt = new Date().toISOString();
-		await c.env.TUNNEL.put(key, tunnel_url, {
-			metadata: { updated_at: updatedAt, source_tunnel_name: tunnel_name },
-			...(expiration_ttl === undefined ? {} : { expirationTtl: expiration_ttl }),
+		try {
+			await c.env.TUNNEL.put(key, tunnel_url, {
+				metadata: { updated_at: updatedAt, source_tunnel_name: tunnel_name },
+				...(expiration_ttl === undefined ? {} : { expirationTtl: expiration_ttl }),
+			});
+		} catch (error) {
+			log.error("update_tunnel.kv_put_failed", {
+				...requestFields(c),
+				tunnel_name: key,
+				detail: error instanceof Error ? error.message : String(error),
+			});
+			throw error;
+		}
+
+		log.info("update_tunnel.written", {
+			...requestFields(c),
+			tunnel_name: key,
+			tunnel_url,
+			expiration_ttl: expiration_ttl ?? null,
 		});
 
 		return c.json({
