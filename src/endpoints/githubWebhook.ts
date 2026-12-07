@@ -1,12 +1,6 @@
 import type { Handler } from "hono";
+import { normalizeTunnelName } from "../tunnelName";
 import { type TunnelEnv } from "../types";
-
-/**
- * 转发目标在 KV 中的 key。
- * 用户给出的 key 写作 JENKINS_TUNNEl（末尾为小写 l），通常是 JENKINS_TUNNEL 的笔误，
- * 因此两个都查，优先使用全大写的 JENKINS_TUNNEL。
- */
-const TARGET_KEYS = ["JENKINS_TUNNEL", "JENKINS_TUNNEl"] as const;
 
 /** 不应透传的请求头（逐跳头、CF 内部头、由 fetch 自行计算的头） */
 const SKIP_REQUEST_HEADERS = new Set([
@@ -55,9 +49,9 @@ function parseHttpUrl(value: string): URL | null {
 const JENKINS_WEBHOOK_PATH = "/github-webhook/";
 
 /**
- * cpolar 同步脚本写进 KV 的通常只是隧道根地址，直接 POST 到 Jenkins 的 "/" 会被
- * CSRF crumb 拦截（403 No valid crumb）。根地址自动补上 /github-webhook/；
- * KV 里已经写了完整路径时保持原样。
+ * KV 里通常只存隧道根域名，直接 POST 到 "/" 会被 Jenkins 的 CSRF crumb 拦截
+ * （403 No valid crumb）。根地址自动补 /github-webhook/；已写完整路径则原样使用，
+ * 这样同一个 Worker 也能转发到非 Jenkins 的 webhook 地址。
  */
 function resolveTargetUrl(value: string): URL | null {
 	const url = parseHttpUrl(value);
@@ -104,6 +98,35 @@ async function verifyGitHubSignature(
 	return crypto.subtle.verify("HMAC", key, signature, payload);
 }
 
+/**
+ * 旧的无名称路径兼容逻辑：先找历史 key JENKINS_TUNNEL / JENKINS_TUNNEl，
+ * 再在 KV 里找任意含 JENKINS 的隧道主 key（跳过 _HTTP / _HTTPS 变体）。
+ */
+async function findLegacyTarget(kv: KVNamespace): Promise<string | undefined> {
+	for (const key of ["JENKINS_TUNNEL", "JENKINS_TUNNEl"]) {
+		const value = await kv.get(key);
+		if (value?.trim()) return value.trim();
+	}
+
+	let cursor: string | undefined;
+	do {
+		const page = await kv.list({ cursor });
+		for (const item of page.keys) {
+			const name = item.name;
+			if (
+				name.toUpperCase().includes("JENKINS") &&
+				!/_HTTPS?$/.test(name.toUpperCase())
+			) {
+				const value = await kv.get(name);
+				if (value?.trim()) return value.trim();
+			}
+		}
+		cursor = page.list_complete ? undefined : page.cursor;
+	} while (cursor);
+
+	return undefined;
+}
+
 export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 	if (c.req.method !== "POST") {
 		return c.json({ error: "Method Not Allowed" }, 405, { Allow: "POST" });
@@ -113,22 +136,34 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 	const payload = await c.req.raw.arrayBuffer();
 
 	const secret = c.env.GITHUB_WEBHOOK_SECRET;
-	if (secret && !(await verifyGitHubSignature(secret, c.req.header("X-Hub-Signature-256"), payload))) {
+	if (
+		secret &&
+		!(await verifyGitHubSignature(
+			secret,
+			c.req.header("X-Hub-Signature-256"),
+			payload,
+		))
+	) {
 		return c.json({ error: "Invalid webhook signature" }, 401);
 	}
 
+	const rawName = c.req.param("tunnel_name");
+	const tunnelName = rawName ? normalizeTunnelName(rawName) : undefined;
+
 	let targetUrl: string | undefined;
-	for (const key of TARGET_KEYS) {
-		const value = await c.env.TUNNEL.get(key);
-		if (value?.trim()) {
-			targetUrl = value.trim();
-			break;
-		}
+	if (tunnelName) {
+		targetUrl = (await c.env.TUNNEL.get(tunnelName))?.trim() || undefined;
+	} else {
+		targetUrl = await findLegacyTarget(c.env.TUNNEL);
 	}
 
 	if (!targetUrl) {
 		return c.json(
-			{ error: "转发地址未配置：KV 中找不到 JENKINS_TUNNEL" },
+			{
+				error: tunnelName
+					? `转发地址未配置：KV 中找不到 ${tunnelName}`
+					: "转发地址未配置：KV 中找不到 JENKINS_TUNNEL 或任何含 JENKINS 的隧道",
+			},
 			500,
 		);
 	}
@@ -136,7 +171,11 @@ export const githubWebhook: Handler<{ Bindings: TunnelEnv }> = async (c) => {
 	const target = resolveTargetUrl(targetUrl);
 	if (!target) {
 		return c.json(
-			{ error: "KV 中的 JENKINS_TUNNEL 不是合法的 http(s) URL" },
+			{
+				error: tunnelName
+					? `KV 中的 ${tunnelName} 不是合法的 http(s) URL`
+					: "KV 中的转发地址不是合法的 http(s) URL",
+			},
 			500,
 		);
 	}

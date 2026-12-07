@@ -1,34 +1,37 @@
-# cf-worker-tunnel
+# tunnel-api
 
-把 GitHub Webhook 通过 Cloudflare Worker 转发到内网 Jenkins 的轻量隧道服务。
+把 GitHub Webhook 通过 Cloudflare Worker 转发到内网服务的轻量隧道服务。
 
-cpolar 把本地 Jenkins 暴露成一个公网 URL，同步脚本定时把这个 URL 写进 Cloudflare KV；GitHub 发 webhook 时，Worker 从 KV 取出最新地址，校验签名后原样转发给 Jenkins。
+cpolar 把本地服务暴露成公网域名，[tunnel_sync](https://github.com/Lawwaikit/tunnel_sync) 定时把**全部隧道**以「隧道名大写 → 域名」写进 Cloudflare KV；GitHub 发 webhook 时，Worker 按路径里的隧道名查 KV，校验签名后原样转发到对应地址。
 
 ```text
-cpolar 隧道地址 ──jenkins_tunnel_sync.py──> POST /update-tunnel ──> KV (JENKINS_TUNNEL)
-GitHub Webhook ──> POST /github-webhook/ ──> Worker ──读 KV──> Jenkins (/github-webhook/)
+cpolar 全部隧道 ──tunnel_sync.py──> POST /update-tunnels ──> KV (EXAMPLE_TUNNEL -> https://tunnel.example.com)
+GitHub Webhook ──> POST /github-webhook/example_tunnel ──> Worker ──读 KV──> 对应域名
 ```
 
-同步脚本的凭据、参数、后台运行与排障说明见 [jenkins_tunnel_sync](https://github.com/Lawwaikit/jenkins_tunnel_sync)
+同步脚本的凭据、参数、systemd 部署与排障说明见 [tunnel_sync](https://github.com/Lawwaikit/tunnel_sync)。
 
 ## 技术栈
 
 - Cloudflare Workers（Wrangler 4，compat date 2026-11-27）
 - Hono 4 + chanfana 3 + zod 4，自动生成 OpenAPI 3.1 schema 与 Swagger UI
-- KV 绑定 `TUNNEL` 保存隧道地址
+- KV 绑定 `TUNNEL` 保存隧道域名，支持按 `expirationTtl` 自动过期（最小 60 秒）
 - Python 同步脚本：`requests` + `beautifulsoup4`
 
 ## 项目结构
 
 ```text
 src/
-  index.ts                     Hono 入口、Swagger、OpenAPI 路由注册
+  index.ts                     Hono 入口、Swagger、路由注册
   types.ts                     Env 绑定类型
+  auth.ts                      更新接口 Bearer 鉴权
+  tunnelName.ts                隧道名规范化（与同步脚本共用同一规则）
   endpoints/
-    updateTunnel.ts            POST /update-tunnel，写入 KV
-    githubWebhook.ts           /github-webhook，校验签名并转发
-jenkins_tunnel_sync.py         定时抓取 cpolar 隧道并上报
-jenkins_tunnel_sync.README.md  同步脚本说明
+    updateTunnel.ts            POST /update-tunnel，写单条
+    updateTunnels.ts           POST /update-tunnels，批量写全部隧道
+    githubWebhook.ts           /github-webhook/<tunnel_name>，校验签名并转发
+tunnel_sync.py                 定时抓取 cpolar 隧道并上报（详见脚本仓库）
+deploy.sh                      systemd 部署脚本
 wrangler.jsonc                 Worker 配置（KV 绑定在这里）
 ```
 
@@ -90,54 +93,81 @@ npx wrangler secret put UPDATE_TUNNEL_TOKEN
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 ```
 
-- `UPDATE_TUNNEL_TOKEN`：设置后 `/update-tunnel` 必须带 `Authorization: Bearer <token>`。同步脚本在运行环境设置同名环境变量后会自动带上该头。
-- `GITHUB_WEBHOOK_SECRET`：必须与 GitHub Webhook 页面填写的 Secret 完全一致。设置后 `/github-webhook/` 校验 `X-Hub-Signature-256`（HMAC-SHA256）；不设置则跳过校验。
+- `UPDATE_TUNNEL_TOKEN`：设置后 `/update-tunnel` 和 `/update-tunnels` 必须带 `Authorization: Bearer <token>`。同步脚本在运行环境设置同名环境变量后会自动带上该头。
+- `GITHUB_WEBHOOK_SECRET`：必须与 GitHub Webhook 页面填写的 Secret 完全一致。设置后 webhook 校验 `X-Hub-Signature-256`（HMAC-SHA256）；不设置则跳过校验。
 
 `wrangler secret put` 会立即创建并部署新版本；也可以在 Dashboard → Worker → Settings → Variables and Secrets 添加后 Deploy。
 
 ## 接口
 
-### `POST /update-tunnel`
+### `POST /update-tunnels`（同步脚本使用）
 
-由同步脚本调用，把 URL 写入 KV（key = `tunnel_name`，value = `tunnel_url`，metadata 记录 `updated_at`）。
+批量写入全部隧道。请求体：
+
+```json
+{
+  "tunnels": [
+    { "tunnel_name": "example_tunnel", "tunnel_url": "https://tunnel.example.com" },
+    { "tunnel_name": "nas", "tunnel_url": "tcp://1.tcp.cpolar.cn:1234" }
+  ],
+  "expiration_ttl": 60
+}
+```
+
+- `tunnel_name` 写入前统一转成全大写（空白折叠为 `_`）：`example_tunnel` → `EXAMPLE_TUNNEL`。KV 里 K = 隧道名，V = 域名。
+- `tunnel_url` 必须带协议和主机；http/https/tcp 等都能写入 KV（TCP 地址不能作为 webhook 目标）。
+- `expiration_ttl` 可选，单位秒，**最小 60**（Cloudflare KV 限制）。不传则永不过期。同步脚本固定传 `SYNC_INTERVAL`。
+- 同一 key 会被去重（KV 对同一 key 每秒只能写一次，重复写会 429）。
+
+成功返回：
+
+```json
+{"success":true,"count":2,"tunnels":[{"tunnel_name":"EXAMPLE_TUNNEL","tunnel_url":"https://tunnel.example.com","expiration_ttl":60}],"updated_at":"..."}
+```
+
+### `POST /update-tunnel`（单条，兼容手测）
 
 ```bash
 curl -X POST https://<your-worker>/update-tunnel \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -d '{"tunnel_name":"JENKINS_TUNNEL","tunnel_url":"https://jenkins.example.com"}'
+  -d '{"tunnel_name":"example_tunnel","tunnel_url":"https://tunnel.example.com","expiration_ttl":60}'
 ```
 
-成功返回：
+成功返回 `success / tunnel_name（大写）/ tunnel_url / expiration_ttl / expires_at / updated_at`；不传 `expiration_ttl` 时没有过期字段。
 
-```json
-{"success":true,"tunnel_name":"JENKINS_TUNNEL","tunnel_url":"https://jenkins.example.com","updated_at":"..."}
-```
+两个更新接口都要求 Bearer token（配置了 `UPDATE_TUNNEL_TOKEN` 时），否则 401。
 
-`tunnel_url` 必须是合法的 http(s) URL，否则返回 400（校验错误会指出 `body.tunnel_url`）。`UPDATE_TUNNEL_TOKEN` 未设置时无需 `Authorization` 头。
+### `/github-webhook/<tunnel_name>`
 
-### `/github-webhook/` 和 `/github-webhook`
-
-GitHub Webhook 页面把 Payload URL 填为 `https://<your-worker>/github-webhook/`。只接受 POST，其他方法返回 405。
+GitHub Webhook 页面把 Payload URL 填为 `https://<your-worker>/github-webhook/example_tunnel`。路径里的名字会按同一规则转大写后查 KV，因此 `example_tunnel`、`EXAMPLE_TUNNEL`、`Example_Tunnel` 等价。只接受 POST，其他方法返回 405。
 
 行为说明：
 
-- 从 KV 读取 `JENKINS_TUNNEL`（也兼容笔误 `JENKINS_TUNNEl`），优先使用全大写那个。
+- 从 KV 读取 `<TUNNEL_NAME>` 作为转发目标；读不到返回 500。
+- **同名 http/https 双隧道**：同步脚本会额外写 `<NAME>_HTTP` / `<NAME>_HTTPS`，把 Payload URL 换成对应 key 即可按协议精确转发，例如 `/github-webhook/example_tunnel_https`。
 - 读取原始 body 后再校验 HMAC，避免解析后字节变化导致签名失败。
 - 转发时过滤逐跳头和 Cloudflare 内部头；上游的响应状态和响应体原样回传。
 - 上游超时 8 秒——GitHub 对 webhook 投递的等待上限约 10 秒，超时更短可以避免 GitHub 先判超时并重试。
-- KV 里通常写 cpolar 给出的隧道根地址（如 `http://abc.r36.cpolar.top`）。Worker 会自动补上 Jenkins GitHub 插件的 `/github-webhook/` 路径：该路径实现 `UnprotectedRootAction`，豁免 CSRF crumb 校验。如果直接 POST 到 Jenkins 根路径 `/`，会得到 `403 No valid crumb was included in the request`。KV 里已写完整路径时保持原样。
+- KV 里通常写 cpolar 给出的根域名（如 `http://tunnel.example.com`）。Worker 会自动补 Jenkins GitHub 插件的 `/github-webhook/` 路径：该路径实现 `UnprotectedRootAction`，豁免 CSRF crumb 校验。如果 KV 里写的是带完整路径的 URL，则原样转发（可用于非 Jenkins 的 webhook 地址）。
 - KV 是最终一致的，更新地址后全球生效可能有短暂延迟；刚更新就 Ping 可能读到旧值。
+
+### `/github-webhook`（旧路径，兼容保留）
+
+不带隧道名时先找历史 key `JENKINS_TUNNEL` / `JENKINS_TUNNEl`，再在 KV 里找任意含 `JENKINS` 的隧道主 key。新的 GitHub Webhook 建议改用带隧道名的路径。
 
 ## 常见错误
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `400 tunnel_url 必须是合法的 http(s) URL` | 请求体缺少 `http://` 或 `https://`；Swagger 默认示例 `"string"` 也会触发 |
-| `401 Unauthorized` | `/update-tunnel` 缺少或错误的 Bearer token |
+| `400 expiration_ttl 最小为 60 秒` | TTL 小于 Cloudflare KV 下限；把 `SYNC_INTERVAL` 调到 ≥ 60 |
+| `400 tunnel_url 必须是带协议和主机的合法 URL` | URL 缺少 `http://` / `tcp://` 等 scheme |
+| `401 Unauthorized` | 更新接口缺少或错误的 Bearer token |
 | `401 Invalid webhook signature` | GitHub Webhook Secret 与 Worker 的 `GITHUB_WEBHOOK_SECRET` 不一致 |
-| `403 No valid crumb was included in the request` | 请求打到了 Jenkins 根路径；Worker 已自动补 `/github-webhook/`，若自己直连 Jenkins 请确认路径 |
-| `502 转发失败 ... timeout` | Jenkins 8 秒内未响应，检查隧道和 Jenkins 状态 |
+| `500 转发地址未配置：KV 中找不到 XXX` | 隧道名拼错，或脚本还没上报；查 `tunnels.json` 和 KV key |
+| `500 KV 中的 XXX 不是合法的 http(s) URL` | 该 key 存的是 TCP 地址，不能作为 webhook 目标；换成 http/https 变体 key |
+| `403 No valid crumb was included in the request` | 请求打到了 Jenkins 根路径；检查 KV URL 和自动补路径逻辑 |
+| `502 转发失败 ... timeout` | 上游 8 秒内未响应，检查隧道和服务状态 |
 | 刚更新 KV 后 Ping 失败 | KV 最终一致，等几十秒重试 |
 
-部署后建议在 GitHub Webhook 页面点一次 **Ping** 做真实链路验证；`ping` 事件不会触发构建，但能确认签名和转发都正常。脚本上报失败（登录 cpolar、代理、systemd 服务）的问题见 [jenkins_tunnel_sync.README.md](jenkins_tunnel_sync.README.md)。
+部署后建议在 GitHub Webhook 页面点一次 **Ping** 做真实链路验证；`ping` 事件不会触发构建，但能确认签名和转发都正常。脚本上报失败（登录 cpolar、代理、systemd 服务）的问题见 [tunnel_sync](https://github.com/Lawwaikit/tunnel_sync)。

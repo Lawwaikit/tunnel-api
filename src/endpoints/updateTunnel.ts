@@ -1,33 +1,49 @@
 import { contentJson, OpenAPIRoute } from "chanfana";
 import { z } from "zod";
+import { isAuthorized } from "../auth";
+import { isValidTunnelName, normalizeTunnelName } from "../tunnelName";
 import { type AppContext } from "../types";
 
-const HttpUrl = z.string().refine(
+/**
+ * 同步脚本会上报所有隧道，包含 tcp://1.tcp.cpolar.cn:1234 这类 TCP 地址。
+ * 写入 KV 时只要求「有协议 + 有主机」；能否作为 webhook 目标由转发接口另行校验。
+ */
+export const TunnelUrl = z.string().refine(
 	(value) => {
 		try {
-			const url = new URL(value);
-			return url.protocol === "http:" || url.protocol === "https:";
+			return Boolean(new URL(value).hostname);
 		} catch {
 			return false;
 		}
 	},
-	"tunnel_url 必须是合法的 http(s) URL",
+	"tunnel_url 必须是带协议和主机的合法 URL（如 https://a.cpolar.top 或 tcp://a.cpolar.cn:1234）",
 );
 
+/** Cloudflare KV 的 expirationTtl 下限是 60 秒。 */
+export const ExpirationTtl = z
+	.number()
+	.int()
+	.min(60, "expiration_ttl 最小为 60 秒")
+	.max(31_536_000, "expiration_ttl 最大为 31536000 秒（1 年）")
+	.describe("KV 过期时间（秒），最小 60；不传则永不过期");
+
+export const TunnelName = z
+	.string()
+	.trim()
+	.min(1, "tunnel_name 不能为空")
+	.max(255, "tunnel_name 最长 255 个字符")
+	.describe("隧道名，写入 KV 前会转成全大写，例如 example_tunnel -> EXAMPLE_TUNNEL");
+
 const UpdateTunnelBody = z.object({
-	tunnel_name: z
-		.string()
-		.trim()
-		.min(1, "tunnel_name 不能为空")
-		.max(255, "tunnel_name 最长 255 个字符")
-		.describe("KV 中的 key，例如 JENKINS_TUNNEL"),
-	tunnel_url: HttpUrl.describe("要保存的隧道 URL"),
+	tunnel_name: TunnelName,
+	tunnel_url: TunnelUrl.describe("要保存的隧道域名（http/https/tcp 等均可）"),
+	expiration_ttl: ExpirationTtl.optional(),
 });
 
 export class UpdateTunnel extends OpenAPIRoute {
 	schema = {
 		tags: ["Tunnel"],
-		summary: "更新隧道 URL（写入 TUNNEL KV）",
+		summary: "更新单条隧道 URL（写入 TUNNEL KV）",
 		request: {
 			body: contentJson(UpdateTunnelBody),
 		},
@@ -40,10 +56,15 @@ export class UpdateTunnel extends OpenAPIRoute {
 							success: z.boolean(),
 							tunnel_name: z.string(),
 							tunnel_url: z.string(),
+							expiration_ttl: z.number().optional(),
+							expires_at: z.string().optional(),
 							updated_at: z.string(),
 						}),
 					},
 				},
+			},
+			"400": {
+				description: "tunnel_name 规范化后不是合法 KV key",
 			},
 			"401": {
 				description: "Bearer Token 无效（仅在配置 UPDATE_TUNNEL_TOKEN 时生效）",
@@ -52,25 +73,36 @@ export class UpdateTunnel extends OpenAPIRoute {
 	};
 
 	async handle(c: AppContext) {
-		// 可选鉴权：设置 UPDATE_TUNNEL_TOKEN secret 后，调用方必须带 Bearer Token
-		const token = c.env.UPDATE_TUNNEL_TOKEN;
-		if (token && c.req.header("Authorization") !== `Bearer ${token}`) {
+		if (!isAuthorized(c)) {
 			return c.json({ success: false, error: "Unauthorized" }, 401);
 		}
 
 		const data = await this.getValidatedData<typeof this.schema>();
-		const { tunnel_name, tunnel_url } = data.body;
-		const updatedAt = new Date().toISOString();
+		const { tunnel_name, tunnel_url, expiration_ttl } = data.body;
+		const key = normalizeTunnelName(tunnel_name);
+		if (!isValidTunnelName(key)) {
+			return c.json(
+				{ success: false, error: "tunnel_name 规范化后不是合法 KV key" },
+				400,
+			);
+		}
 
-		// key = tunnel_name，value = tunnel_url
-		await c.env.TUNNEL.put(tunnel_name, tunnel_url, {
-			metadata: { updated_at: updatedAt },
+		const updatedAt = new Date().toISOString();
+		await c.env.TUNNEL.put(key, tunnel_url, {
+			metadata: { updated_at: updatedAt, source_tunnel_name: tunnel_name },
+			...(expiration_ttl === undefined ? {} : { expirationTtl: expiration_ttl }),
 		});
 
 		return c.json({
 			success: true,
-			tunnel_name,
+			tunnel_name: key,
 			tunnel_url,
+			...(expiration_ttl === undefined
+				? {}
+				: {
+						expiration_ttl,
+						expires_at: new Date(Date.now() + expiration_ttl * 1000).toISOString(),
+					}),
 			updated_at: updatedAt,
 		});
 	}

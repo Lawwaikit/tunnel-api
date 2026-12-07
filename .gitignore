@@ -146,6 +146,9 @@ dist
 
 .tern-port
 
+# VSCode / editor settings
+.vscode/
+
 # Stores VSCode versions used for testing VSCode extensions
 
 .vscode-test
@@ -170,13 +173,10 @@ dist
 __pycache__/
 *.pyc
 
-# Runtime output from jenkins_tunnel_sync.py
+# Runtime output from tunnel_sync.py
 tunnels.json
 sync.out.log
 sync.err.log
 
 # AI agent
 .workbuddy/
-
-# VSCode / editor settings
-.vscode/
