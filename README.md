@@ -15,7 +15,7 @@ GitHub Webhook ──> POST /github-webhook/example_tunnel ──> Worker ──
 
 - Cloudflare Workers（Wrangler 4，compat date 2026-11-27）
 - Hono 4 + chanfana 3 + zod 4，自动生成 OpenAPI 3.1 schema 与 Swagger UI
-- KV 绑定 `TUNNEL` 保存隧道域名，支持按 `expirationTtl` 自动过期（最小 60 秒）
+- KV 绑定 `TUNNEL` 保存隧道域名，按默认策略持久化（不设过期时间，避免同步延迟导致 key 失效）
 - Python 同步脚本：`requests` + `beautifulsoup4`
 
 ## 项目结构
@@ -31,10 +31,11 @@ src/
     updateTunnel.ts            POST /update-tunnel，写单条
     updateTunnels.ts           POST /update-tunnels，批量写全部隧道
     githubWebhook.ts           /github-webhook/<tunnel_name>，校验签名并转发
-tunnel_sync.py                 定时抓取 cpolar 隧道并上报（详见脚本仓库）
-deploy.sh                      systemd 部署脚本
-wrangler.jsonc                 Worker 配置（KV 绑定在这里）
+wrangler.jsonc                 Worker 配置：KV 绑定、observability 日志开关
+worker-configuration.d.ts       由 wrangler types 生成，不要手工维护
 ```
+
+同步脚本 `tunnel_sync.py` 与 systemd 部署脚本 `deploy.sh` 在独立仓库 [tunnel_sync](https://github.com/Lawwaikit/tunnel_sync)，不在本仓库内。本仓库只负责 Worker 侧。
 
 ## 本地开发
 
@@ -109,21 +110,20 @@ npx wrangler secret put GITHUB_WEBHOOK_SECRET
 {
   "tunnels": [
     { "tunnel_name": "example_tunnel", "tunnel_url": "https://tunnel.example.com" },
-    { "tunnel_name": "nas", "tunnel_url": "tcp://1.tcp.cpolar.cn:1234" }
-  ],
-  "expiration_ttl": 60
+    { "tunnel_name": "nas", "tunnel_url": "tcp://<tunnel-host>:1234" }
+  ]
 }
 ```
 
 - `tunnel_name` 写入前统一转成全大写（空白折叠为 `_`）：`example_tunnel` → `EXAMPLE_TUNNEL`。KV 里 K = 隧道名，V = 域名。
 - `tunnel_url` 必须带协议和主机；http/https/tcp 等都能写入 KV（TCP 地址不能作为 webhook 目标）。
-- `expiration_ttl` 可选，单位秒，**最小 60**（Cloudflare KV 限制）。不传则永不过期。同步脚本固定传 `SYNC_INTERVAL`。
+- **不设置过期时间**：写入时不传 `expirationTtl`，走 KV 默认策略（永不过期）。旧调用方多传的 `expiration_ttl` 会被忽略，不影响写入、也不会过期。
 - 同一 key 会被去重（KV 对同一 key 每秒只能写一次，重复写会 429）。
 
 成功返回：
 
 ```json
-{"success":true,"count":2,"tunnels":[{"tunnel_name":"EXAMPLE_TUNNEL","tunnel_url":"https://tunnel.example.com","expiration_ttl":60}],"updated_at":"..."}
+{"success":true,"count":2,"tunnels":[{"tunnel_name":"EXAMPLE_TUNNEL","tunnel_url":"https://tunnel.example.com"}],"updated_at":"..."}
 ```
 
 ### `POST /update-tunnel`（单条，兼容手测）
@@ -132,10 +132,10 @@ npx wrangler secret put GITHUB_WEBHOOK_SECRET
 curl -X POST https://<your-worker>/update-tunnel \
   -H 'Content-Type: application/json' \
   -H 'Authorization: Bearer <token>' \
-  -d '{"tunnel_name":"example_tunnel","tunnel_url":"https://tunnel.example.com","expiration_ttl":60}'
+  -d '{"tunnel_name":"example_tunnel","tunnel_url":"https://tunnel.example.com"}'
 ```
 
-成功返回 `success / tunnel_name（大写）/ tunnel_url / expiration_ttl / expires_at / updated_at`；不传 `expiration_ttl` 时没有过期字段。
+成功返回 `success / tunnel_name（大写）/ tunnel_url / updated_at`，不含过期时间字段。
 
 两个更新接口都要求 Bearer token（配置了 `UPDATE_TUNNEL_TOKEN` 时），否则 401。
 
@@ -159,7 +159,16 @@ GitHub Webhook 页面把 Payload URL 填为 `https://<your-worker>/github-webhoo
 
 ## 日志
 
-Worker 已开启 Workers Logs（`wrangler.jsonc` 的 `observability.enabled: true`），接口按结构化 JSON 输出日志，每条都带 `level` / `event` / `ts` / `request_id`，同一请求可用 `request_id` 串起来。
+Worker 已开启 Workers Logs。`wrangler.jsonc` 中的配置是嵌套结构：
+
+```jsonc
+"observability": {
+  "logs": { "enabled": true, "invocation_logs": true },
+  "traces": { "enabled": false }
+}
+```
+
+接口按结构化 JSON 输出日志，每条都带 `level` / `event` / `ts` / `request_id`，同一请求可用 `request_id` 串起来。
 
 主要事件：
 
@@ -170,24 +179,20 @@ Worker 已开启 Workers Logs（`wrangler.jsonc` 的 `observability.enabled: tru
 | `route.not_found` | 404 |
 | `update_tunnel.unauthorized` / `update_tunnels.unauthorized` | 更新接口鉴权失败 |
 | `update_tunnel.invalid_name` / `update_tunnels.invalid_name` | 隧道名规范化后不是合法 KV key |
-| `update_tunnel.written` / `update_tunnels.written` | 写入 KV 成功（含隧道名、URL、TTL、去重数） |
+| `update_tunnel.written` / `update_tunnels.written` | 写入 KV 成功（含隧道名、URL、去重数） |
 | `update_tunnel.kv_put_failed` / `update_tunnels.kv_put_failed` | KV 写入失败 |
 | `webhook.invalid_signature` / `webhook.method_not_allowed` | 签名错误 / 非 POST |
 | `webhook.target_missing` / `webhook.invalid_target_url` | KV 里找不到目标或目标 URL 非法 |
 | `webhook.forwarded` / `webhook.forward_failed` | 转发成功（含上游状态码、耗时）或失败 |
 
-查看方式：
+查看方式（按可靠性排序）：
 
-```bash
-# 实时看线上日志（需要 Cloudflare CLI）
-cf observability tail --worker tunnel-api
+1. **Dashboard（最稳）**：**Workers & Pages → tunnel-api → Observability → Logs**，可按 `event`、`level`、`request_id`、`path`、`status` 等字段过滤和聚合，还能查最近 7 天的历史日志。例如排查某次同步按 `event = update_tunnels.written` 过滤；看 webhook 转发按 `event = webhook.forwarded` 或 `webhook.forward_failed` 过滤。
+2. **新版 Cloudflare CLI**：`cf observability tail --worker tunnel-api`（需先 `npm i -g cf` 并 `cf auth login`；`cf` 的凭据独立于 Wrangler 登录）。
+3. **`wrangler tail`**：`npx wrangler tail tunnel-api`。它直连 WebSocket 端点 `tail.developers.workers.dev`，若本地 DNS 解析不了该域名（报 `getaddrinfo ENOTFOUND tail.developers.workers.dev`）或代理不放行 CONNECT，就换用上面两种方式——Worker 和日志采集本身不受影响。
+4. **本地开发**：`npx wrangler dev` 的终端会直接打印日志。
 
-# 本地开发实时日志
-npx wrangler dev        # 终端直接打印
-npx wrangler tail tunnel-api   # 已部署 Worker 的实时 tail
-```
-
-Dashboard：**Workers & Pages → tunnel-api → Observability → Logs**，可按 `event`、`level`、`request_id`、`path`、`status` 等字段过滤和聚合。例如想排查某次同步，按 `event = update_tunnels.written` 过滤；想看某次 webhook 转发，按 `event = webhook.forwarded` 或 `webhook.forward_failed` 过滤。
+Dashboard 还支持 Query Builder 做结构化查询、聚合，以及配置 Issues / Monitors 对错误日志告警。
 
 日志不打印请求体、Bearer token 或 webhook secret，但会记录转发的目标 URL 和隧道名——这些是排障所需，配置 `GITHUB_WEBHOOK_SECRET` 时不要在 Secret 里放敏感数据以外的信息。
 
@@ -195,7 +200,6 @@ Dashboard：**Workers & Pages → tunnel-api → Observability → Logs**，可�
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `400 expiration_ttl 最小为 60 秒` | TTL 小于 Cloudflare KV 下限；把 `SYNC_INTERVAL` 调到 ≥ 60 |
 | `400 tunnel_url 必须是带协议和主机的合法 URL` | URL 缺少 `http://` / `tcp://` 等 scheme |
 | `401 Unauthorized` | 更新接口缺少或错误的 Bearer token |
 | `401 Invalid webhook signature` | GitHub Webhook Secret 与 Worker 的 `GITHUB_WEBHOOK_SECRET` 不一致 |
@@ -204,5 +208,7 @@ Dashboard：**Workers & Pages → tunnel-api → Observability → Logs**，可�
 | `403 No valid crumb was included in the request` | 请求打到了 Jenkins 根路径；检查 KV URL 和自动补路径逻辑 |
 | `502 转发失败 ... timeout` | 上游 8 秒内未响应，检查隧道和服务状态 |
 | 刚更新 KV 后 Ping 失败 | KV 最终一致，等几十秒重试 |
+| `wrangler tail` 报 `getaddrinfo ENOTFOUND tail.developers.workers.dev` | 本地 DNS/代理问题，不是 Worker 故障；改用 Dashboard → Observability → Logs |
+| `cf observability tail` 提示 `Unknown command: tail` | `cf` 版本过旧，升级到最新版或改用 Dashboard |
 
 部署后建议在 GitHub Webhook 页面点一次 **Ping** 做真实链路验证；`ping` 事件不会触发构建，但能确认签名和转发都正常。脚本上报失败（登录 cpolar、代理、systemd 服务）的问题见 [tunnel_sync](https://github.com/Lawwaikit/tunnel_sync)。

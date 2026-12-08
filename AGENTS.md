@@ -18,11 +18,13 @@ GitHub Webhook ──> POST /github-webhook/example_tunnel ──> Worker ──
 1. **动 Workers / KV 代码前先查当前官方文档**——已有知识可能过时。Workers 文档：<https://developers.cloudflare.com/workers/>；KV 文档：<https://developers.cloudflare.com/kv/>；限额从 `/workers/platform/limits` 等页面取。MCP：`https://docs.mcp.cloudflare.com/mcp`。
 2. **secret 不进代码库**：`UPDATE_TUNNEL_TOKEN`、`GITHUB_WEBHOOK_SECRET` 只能用 `wrangler secret put` 或本地 `.dev.vars`（已 gitignore）配置，**不要写进 `wrangler.jsonc` 的 `vars`**。文档和示例里用 `<your-worker>` / `<token>` 占位。
 3. **隧道名规范化规则必须与同步脚本一致**：`src/tunnelName.ts` 的 `normalizeTunnelName` = 去首尾空白 → 空白折叠为 `_` → 全大写。改这里必须同步改 `tunnel_sync.py` 的 `normalize_tunnel_name`。
-4. **KV `expirationTtl` 最小 60 秒**；同一 key 每秒最多写 1 次，批量写入前必须按 key 去重，否则 429。
+4. **KV 不设过期时间**：写入时不传 `expirationTtl`，走 KV 默认策略（永不过期），避免同步延迟导致 key 提前失效。同一 key 每秒最多写 1 次，批量写入前必须按 key 去重，否则 429。
 5. **改了 `wrangler.jsonc` 的 binding 后必须重新生成类型**：`npm run cf-typegen`（等价于 `wrangler types`）。
 6. **类型检查用 `npx -y -p typescript tsc --noEmit`**：项目未把 TypeScript 列为依赖，直接 `npx tsc` 会误装废弃的 `tsc@2.0.4` 并报错。
 7. **不要恢复模板任务接口**：`/api/tasks` 那套 CRUD 是 chanfana 模板示例，已删除。
-8. **日志用 `src/logger.ts` 的结构化 JSON**：所有新日志走 `log.info/warn/error(event, fields)`，必须带 `event` 和 `request_id`（用 `requestFields(c)`），不要散落 `console.log("字符串")`。CF Workers Logs 会按 JSON 字段索引；查看用 `cf observability tail --worker tunnel-api` 或 Dashboard → Observability。
+8. **日志用 `src/logger.ts` 的结构化 JSON**：所有新日志走 `log.info/warn/error(event, fields)`，必须带 `event` 和 `request_id`（用 `requestFields(c)`），不要散落 `console.log("字符串")`。Workers Logs 会按 JSON 字段索引；授权字段不要打印（token / secret / 请求体）。
+9. **Worker 配置以 `wrangler.jsonc` 为准**：`observability` 现为嵌套结构（`logs.enabled`、`logs.invocation_logs`、`traces.enabled`），不是旧的单层 `observability.enabled`。`wrangler deploy` 会用本地配置覆盖 Dashboard 同名设置，改前先读当前文件。
+10. **不要在本仓库放同步脚本**：`tunnel_sync.py` / `deploy.sh` / `.env.example` 属于独立的 [tunnel_sync](https://github.com/Lawwaikit/tunnel_sync) 仓库，本仓库只保留 Worker 代码与文档。
 
 ## 项目结构
 
@@ -37,10 +39,16 @@ src/
     updateTunnel.ts            POST /update-tunnel，写单条
     updateTunnels.ts           POST /update-tunnels，批量写全部隧道
     githubWebhook.ts           /github-webhook/<tunnel_name>，校验签名并转发
-wrangler.jsonc                 Worker 配置，KV 绑定在这里
+wrangler.jsonc                 Worker 配置：KV 绑定、observability（日志开关）
 worker-configuration.d.ts      由 wrangler types 生成，不要手工维护
-tunnel_sync.py                 定时抓取 cpolar 隧道并上报（详见脚本仓库）
 ```
+
+两个仓库的职责边界：
+
+| 仓库 | 负责 |
+|---|---|
+| 本仓库 `tunnel-api` | Worker：OpenAPI 接口、KV 读写、webhook 校验与转发、结构化日志 |
+| 独立仓库 `tunnel_sync` | Python 脚本：抓 cpolar 隧道、规范化、批量上报；systemd 部署脚本与 `.env` 模板 |
 
 ## 常用命令
 
@@ -52,8 +60,13 @@ npm run cf-typegen                        # 改 binding 后重新生成类型
 npx wrangler secret put UPDATE_TUNNEL_TOKEN
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 npx wrangler deploy                       # 部署，会立即创建新版本
-cf observability tail --worker tunnel-api # 实时看线上结构化日志
 ```
+
+日志查看优先级（本机 `wrangler tail` 可能因 DNS 失败，见下方表格）：
+
+1. Dashboard：Workers & Pages → tunnel-api → Observability → Logs（最稳，可按字段查询历史日志）。
+2. `cf observability tail --worker tunnel-api`（新版 Cloudflare CLI，走 Workers Logs 的 HTTPS 接口）。
+3. `npx wrangler tail tunnel-api`（直连 WebSocket 端点 `tail.developers.workers.dev`，需要该域名可解析且代理放行）。
 
 本地调试需要鉴权分支时在根目录建 `.dev.vars`，保存后重启 `wrangler dev`：
 
@@ -68,16 +81,16 @@ GITHUB_WEBHOOK_SECRET="local-test-secret"
 
 ### `POST /update-tunnels`
 
-- 请求体 `{"tunnels":[{"tunnel_name":"...","tunnel_url":"..."}],"expiration_ttl":60}`。
+- 请求体 `{"tunnels":[{"tunnel_name":"...","tunnel_url":"..."}]}`。
 - `tunnel_name` 统一规范化为全大写后作为 KV key；`tunnel_url` 只校验「有协议 + 有主机」，http/https/tcp 都能写入（TCP 不能作为 webhook 目标）。
-- 必须按 key 去重后再写，避免 KV 同一 key 每秒 1 次的限制。`expiration_ttl` 可选，最小 60 秒；不传则永不过期。
+- 必须按 key 去重后再写，避免 KV 同一 key 每秒 1 次的限制。**不设置过期时间**：不传 `expirationTtl`，走 KV 默认策略（永不过期）。旧调用方若仍带 `expiration_ttl` 字段，zod 会忽略它，不会报错也不会生效。
 - 配置了 `UPDATE_TUNNEL_TOKEN` 时要求 `Authorization: Bearer <token>`，否则 401。
 - 调用方是同步脚本，一次上报全部在线隧道。
 
 ### `POST /update-tunnel`
 
-- 单条版，`{"tunnel_name":"...","tunnel_url":"...","expiration_ttl":60}`；规则同上，保留用于手测和旧调用方。
-- 返回 `tunnel_name` 是规范化后的大写形式，传 TTL 时附带 `expires_at`。
+- 单条版，`{"tunnel_name":"...","tunnel_url":"..."}`；规则同上，保留用于手测和旧调用方。
+- 返回 `success` / `tunnel_name`（规范化后的大写形式）/ `tunnel_url` / `updated_at`，不含过期时间字段。
 
 ### `/github-webhook/:tunnel_name`
 
@@ -113,7 +126,6 @@ GITHUB_WEBHOOK_SECRET="local-test-secret"
 
 | 现象 | 处理 |
 |---|---|
-| `400 expiration_ttl 最小为 60 秒` | TTL 低于 KV 下限，把同步间隔调到 ≥ 60 |
 | `400 tunnel_url 必须是带协议和主机的合法 URL` | 请求体缺 scheme；Swagger 默认示例 `"string"` 也会触发 |
 | `401 Unauthorized` | 更新接口的 Bearer token 缺失或错误 |
 | `401 Invalid webhook signature` | GitHub Secret 与 Worker 的 `GITHUB_WEBHOOK_SECRET` 不一致 |
@@ -122,6 +134,8 @@ GITHUB_WEBHOOK_SECRET="local-test-secret"
 | `403 No valid crumb was included in the request` | POST 打到了根路径；检查 KV URL 和自动补路径逻辑 |
 | `502 转发失败 ... timeout` | 上游 8 秒内未响应，查隧道和服务状态；不要调大超时 |
 | `npx tsc` 报 "not the tsc command" | 用了废弃的 `tsc` 包，改用 `npx -y -p typescript tsc --noEmit` |
+| `wrangler tail` 报 `getaddrinfo ENOTFOUND tail.developers.workers.dev` | 本地 DNS/代理解析不了 tail 的 WebSocket 域名，Worker 本身正常；改用 Dashboard → Observability → Logs，或换能用公共 DNS 的网络/代理 |
+| `cf observability tail` 提示 `Unknown command: tail` | 本地 `cf` 版本过旧（如 0.15.0），升级到最新版或直接用 Dashboard |
 
 ## 通用错误与文档
 

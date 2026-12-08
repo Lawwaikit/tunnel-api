@@ -6,7 +6,7 @@ import { isValidTunnelName, normalizeTunnelName } from "../tunnelName";
 import { type AppContext } from "../types";
 
 /**
- * 同步脚本会上报所有隧道，包含 tcp://1.tcp.cpolar.cn:1234 这类 TCP 地址。
+ * 同步脚本会上报所有隧道，包含 tcp://<tunnel-host>:1234 这类 TCP 地址。
  * 写入 KV 时只要求「有协议 + 有主机」；能否作为 webhook 目标由转发接口另行校验。
  */
 export const TunnelUrl = z.string().refine(
@@ -17,16 +17,8 @@ export const TunnelUrl = z.string().refine(
 			return false;
 		}
 	},
-	"tunnel_url 必须是带协议和主机的合法 URL（如 https://a.cpolar.top 或 tcp://a.cpolar.cn:1234）",
+	"tunnel_url 必须是带协议和主机的合法 URL（如 https://<tunnel-host> 或 tcp://<tunnel-host>:1234）",
 );
-
-/** Cloudflare KV 的 expirationTtl 下限是 60 秒。 */
-export const ExpirationTtl = z
-	.number()
-	.int()
-	.min(60, "expiration_ttl 最小为 60 秒")
-	.max(31_536_000, "expiration_ttl 最大为 31536000 秒（1 年）")
-	.describe("KV 过期时间（秒），最小 60；不传则永不过期");
 
 export const TunnelName = z
 	.string()
@@ -38,7 +30,6 @@ export const TunnelName = z
 const UpdateTunnelBody = z.object({
 	tunnel_name: TunnelName,
 	tunnel_url: TunnelUrl.describe("要保存的隧道域名（http/https/tcp 等均可）"),
-	expiration_ttl: ExpirationTtl.optional(),
 });
 
 export class UpdateTunnel extends OpenAPIRoute {
@@ -57,8 +48,6 @@ export class UpdateTunnel extends OpenAPIRoute {
 							success: z.boolean(),
 							tunnel_name: z.string(),
 							tunnel_url: z.string(),
-							expiration_ttl: z.number().optional(),
-							expires_at: z.string().optional(),
 							updated_at: z.string(),
 						}),
 					},
@@ -80,7 +69,7 @@ export class UpdateTunnel extends OpenAPIRoute {
 		}
 
 		const data = await this.getValidatedData<typeof this.schema>();
-		const { tunnel_name, tunnel_url, expiration_ttl } = data.body;
+		const { tunnel_name, tunnel_url } = data.body;
 		const key = normalizeTunnelName(tunnel_name);
 		if (!isValidTunnelName(key)) {
 			log.warn("update_tunnel.invalid_name", {
@@ -96,9 +85,9 @@ export class UpdateTunnel extends OpenAPIRoute {
 
 		const updatedAt = new Date().toISOString();
 		try {
+			// 不传 expirationTtl：使用 KV 默认策略（永不过期），避免上报延迟导致 key 失效
 			await c.env.TUNNEL.put(key, tunnel_url, {
 				metadata: { updated_at: updatedAt, source_tunnel_name: tunnel_name },
-				...(expiration_ttl === undefined ? {} : { expirationTtl: expiration_ttl }),
 			});
 		} catch (error) {
 			log.error("update_tunnel.kv_put_failed", {
@@ -113,19 +102,12 @@ export class UpdateTunnel extends OpenAPIRoute {
 			...requestFields(c),
 			tunnel_name: key,
 			tunnel_url,
-			expiration_ttl: expiration_ttl ?? null,
 		});
 
 		return c.json({
 			success: true,
 			tunnel_name: key,
 			tunnel_url,
-			...(expiration_ttl === undefined
-				? {}
-				: {
-						expiration_ttl,
-						expires_at: new Date(Date.now() + expiration_ttl * 1000).toISOString(),
-					}),
 			updated_at: updatedAt,
 		});
 	}
